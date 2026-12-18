@@ -863,10 +863,30 @@ impl TestToken {
                 .with_context(format!("allocation {index} (to {to:?})")));
             }
         }
+ fix/tokens-717-718-719-720
         for (index, item) in items.into_iter().enumerate() {
             let to = item.recipient();
             self.try_mint_raw(to, item.amount())
                 .map_err(|err| err.with_context(format!("allocation {index} (to {to:?})")))?;
+
+        // Preflight the cumulative tracked total before the first SAC call, so an
+        // overflowing batch leaves recipients, supply and holders unchanged (#711).
+        // Runtime contract failures (traps, auth) are still reported per call by
+        // `try_mint_raw`; a failure there can leave earlier allocations applied.
+        let current = self.total_tracked.get();
+        let mut projected = current;
+        for item in &items {
+            projected = projected.checked_add(item.amount()).ok_or_else(|| {
+                TestkitError::Misuse(format!(
+                    "batch mint would overflow tracked supply: current total {current}, adding {} base units for {:?} overflows",
+                    item.amount(),
+                    item.recipient()
+                ))
+            })?;
+        }
+        for item in items {
+            self.try_mint_raw(item.recipient(), item.amount())?;
+ main
         }
         Ok(())
     }
@@ -1099,10 +1119,30 @@ impl TestToken {
         I: IntoIterator,
         I::Item: BalanceDeltaAllocation,
     {
-        let deltas: Vec<(Address, i128)> = expected_deltas
+        let raw: Vec<(Address, i128)> = expected_deltas
             .into_iter()
             .map(|item| (item.account().clone(), item.expected_delta()))
             .collect();
+        // Reject conflicting expectations for one account before running `f`.
+        // Identical duplicates are checked once (#714).
+        let mut expected: BTreeMap<Address, i128> = BTreeMap::new();
+        for (addr, delta) in raw {
+            match expected.get(&addr) {
+                Some(&prev) if prev != delta => {
+                    panic!(
+                        "{}",
+                        TestkitError::Misuse(format!(
+                            "conflicting balance expectations for {addr:?}: {prev} and {delta} base units"
+                        ))
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    expected.insert(addr, delta);
+                }
+            }
+        }
+        let deltas: Vec<(Address, i128)> = expected.into_iter().collect();
         let before: Vec<(Address, i128, i128)> = deltas
             .iter()
             .map(|(addr, expected)| (addr.clone(), self.balance(addr), *expected))
@@ -2071,9 +2111,15 @@ impl TokenSnapshot {
     ///
     /// # Errors
     ///
-    /// Returns `Err(TestkitError)` if scaling overflows.
+    /// Returns `Err(TestkitError::Misuse)` if the snapshot has no primary
+    /// account, and `Err(TestkitError)` if scaling overflows. Never panics.
     pub fn balance_whole(&self) -> Result<i128, TestkitError> {
-        base_to_whole_units(self.balance(), SAC_DECIMALS)
+        let raw = self.balance.ok_or_else(|| {
+            TestkitError::Misuse(
+                "snapshot has no primary account; use balance_of_whole(&address) instead".into(),
+            )
+        })?;
+        base_to_whole_units(raw, SAC_DECIMALS)
     }
 
     /// The balance of `account` in **base units** (stroops) recorded in this snapshot.
@@ -2178,13 +2224,9 @@ impl TokenSnapshot {
                 balance_deltas.insert(addr.clone(), b2 - b1);
             }
         }
-        for (addr, b2) in &later.balances {
-            if !self.balances.contains_key(addr) {
-                if let Some(b1) = self.balances.get(addr) {
-                    balance_deltas.insert(addr.clone(), b2 - b1);
-                }
-            }
-        }
+        // An account present only in `later` has no earlier observation, so its
+        // delta is unknown. It is left out (balance_delta_of returns None) rather
+        // than treated as zero. A recorded zero is still reported as Some(0).
 
         TokenDiff {
             token: self.token.clone(),
@@ -2253,9 +2295,13 @@ impl TokenDiff {
     ///
     /// # Errors
     ///
-    /// Returns `Err(TestkitError)` if scaling overflows.
+    /// Returns `Err(TestkitError::Misuse)` if the diff has no primary account
+    /// delta, and `Err(TestkitError)` if scaling overflows. Never panics.
     pub fn balance_delta_whole(&self) -> Result<i128, TestkitError> {
-        base_to_whole_units(self.balance_delta(), SAC_DECIMALS)
+        let raw = self.balance_delta.ok_or_else(|| {
+            TestkitError::Misuse("diff has no primary account balance delta".into())
+        })?;
+        base_to_whole_units(raw, SAC_DECIMALS)
     }
 
     /// The signed change in balance of `account` in **base units** (after minus before).
