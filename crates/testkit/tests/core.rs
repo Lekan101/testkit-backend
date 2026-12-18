@@ -298,6 +298,134 @@ fn fixture_builder_rejects_invalid_configurations() {
     assert!(err_label.err().unwrap().is_misuse());
 }
 
+#[test]
+fn fixture_builder_uses_one_constructor_and_preserves_fixture_setup() {
+    use soroban_sdk::Address;
+    use soroban_testkit::core::{FixtureBuilder, LedgerDefaults, TestEnv, TestFixture};
+
+    struct FixtureProbe {
+        env: TestEnv,
+        first_address: Address,
+    }
+
+    impl TestFixture for FixtureProbe {
+        fn from_env(env: TestEnv) -> Self {
+            let first_address = env.address();
+            Self { env, first_address }
+        }
+
+        fn test_env(&self) -> &TestEnv {
+            &self.env
+        }
+    }
+
+    let defaults = LedgerDefaults::new()
+        .timestamp(500_000)
+        .sequence_number(1234);
+    let expected = TestEnv::with_ledger_defaults_and_seed(defaults.clone(), 77);
+    let seeded: TestEnv = FixtureBuilder::new()
+        .seed(77)
+        .ledger_defaults(defaults)
+        .build();
+
+    assert_eq!(seeded.metadata().timestamp, expected.metadata().timestamp);
+    assert_eq!(seeded.metadata().sequence, expected.metadata().sequence);
+    assert_eq!(
+        seeded.metadata().protocol_version,
+        expected.metadata().protocol_version
+    );
+    assert_eq!(seeded.metadata().seed, expected.metadata().seed);
+    assert_eq!(seeded.address(), expected.address());
+
+    let unseeded_defaults = LedgerDefaults::new().timestamp(900_000);
+    let fixture: FixtureProbe = FixtureBuilder::new()
+        .ledger_defaults(unseeded_defaults.clone())
+        .build();
+    let expected =
+        TestEnv::with_ledger_defaults_and_seed(unseeded_defaults, fixture.test_env().seed());
+    assert_eq!(fixture.test_env().now(), 900_000);
+    assert_eq!(fixture.test_env().generator_position(), 1);
+    assert_eq!(fixture.first_address, expected.address());
+
+    let default_env: TestEnv = FixtureBuilder::new().build();
+    assert_eq!(default_env.now(), 0);
+    assert_eq!(default_env.sequence(), 0);
+    assert_eq!(default_env.generator_position(), 0);
+}
+
+#[test]
+fn labels_normalize_edge_whitespace_and_preserve_interior_whitespace() {
+    use soroban_testkit::core::{FixtureBuilder, TestEnv};
+
+    let env = TestEnv::new();
+    let alice = env.address_with_label(" \talice \t");
+    assert_eq!(env.label_of(&alice), Some("alice".to_string()));
+    assert_eq!(env.address_for_label("  alice\t"), Some(alice));
+
+    let alice_smith = env.address_with_label("alice smith");
+    assert_eq!(
+        env.address_for_label(" alice smith "),
+        Some(alice_smith.clone())
+    );
+    assert_eq!(env.address_for_label("alice  smith"), None);
+
+    let fixture = FixtureBuilder::<TestEnv>::new()
+        .with_account_label(" bob ")
+        .build();
+    assert!(fixture.address_for_label("bob").is_some());
+}
+
+#[test]
+fn try_actors_rejects_late_duplicate_without_allocating_and_preserves_order() {
+    use soroban_testkit::core::TestEnv;
+
+    let mut names: Vec<String> = (0..4096).map(|i| format!("actor-{i}")).collect();
+    names.push("actor-0".to_string());
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let env = TestEnv::new();
+
+    let error = env.try_actors(&names).unwrap_err();
+    assert_eq!(
+        error.message(),
+        "duplicate actor name \"actor-0\" in batch request"
+    );
+    assert_eq!(env.generator_position(), 0);
+
+    let actors = env.try_actors(&["first", "second", "third"]).unwrap();
+    assert_eq!(
+        actors.iter().map(|actor| actor.name()).collect::<Vec<_>>(),
+        vec!["first", "second", "third"]
+    );
+}
+
+#[test]
+fn address_iterator_hint_is_conservative_at_terminal_position() {
+    use soroban_testkit::core::TestEnv;
+
+    let env = TestEnv::with_seed(123);
+    let mut iter = env.address_iter();
+    iter.try_reset_to(u64::MAX - 1).unwrap();
+    assert_eq!(iter.size_hint(), (0, None));
+
+    let mut clone = iter.clone();
+    assert!(clone.next().is_some());
+    assert_eq!(env.generator_position(), u64::MAX);
+    assert_eq!(iter.size_hint(), (0, None));
+}
+
+#[test]
+#[should_panic(expected = "address counter exhausted")]
+fn address_iterator_panics_after_terminal_counter_is_consumed() {
+    use soroban_testkit::core::TestEnv;
+
+    let env = TestEnv::with_seed(123);
+    let mut iter = env.address_iter();
+    iter.try_reset_to(u64::MAX - 1).unwrap();
+    let mut clone = iter.clone();
+    assert!(clone.next().is_some());
+    let _ = iter.next();
+}
+
 // ── Issue #394: Explicit reset semantics for seeded generators ──
 
 #[test]

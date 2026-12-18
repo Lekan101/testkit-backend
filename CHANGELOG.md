@@ -175,6 +175,10 @@ section, so a merge can never land without a place to record the change.
 
 ### Fixed
 
+- Normalize leading and trailing whitespace consistently for generated address labels and lookups;
+  validate actor batches with linear-time duplicate tracking; construct fixture environments only
+  once when ledger defaults are overridden; and report a conservative size hint for shared address
+  iterators near counter exhaustion.
 - `AuthMatrix` isolates recorded authorizations between cells: a cell no
   longer observes the `Env::auths()` recorded by the previous cell, and none
   remain after the run.
