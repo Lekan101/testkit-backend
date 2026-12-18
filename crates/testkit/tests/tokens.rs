@@ -7,6 +7,9 @@
 //! - **base units** (stroops, `10^7` per whole unit) — `mint_raw`, `balance`,
 //!   `assert_balance`, `total_tracked`.
 
+use std::cell::Cell;
+use std::panic::{self, AssertUnwindSafe};
+
 use soroban_sdk::token::TokenClient;
 use soroban_testkit::core::TestEnv;
 use soroban_testkit::tokens::{
@@ -332,6 +335,138 @@ fn token_set_funds_several_assets_and_asserts_them_together() {
     assert_eq!(tokens.token("USDC").tracked_holders(), vec![alice]);
 }
 
+ fix/tokens-batch-and-diff-guards
+#[test]
+fn batch_mint_overflow_is_rejected_before_any_mint() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let bob = env.address();
+
+    // Nonzero starting total, so the preflight compares against a real base.
+    token.mint_raw(&alice, 1);
+    let total_before = token.total_tracked();
+    let holders_before = token.tracked_holders();
+
+    // Each amount fits alone; the cumulative sum with the existing total does not.
+    let result = token.try_mint_many_raw([(&bob, i128::MAX), (&alice, 1)]);
+
+    assert!(result.is_err());
+    assert_eq!(token.total_tracked(), total_before);
+    assert_eq!(token.tracked_holders(), holders_before);
+    assert_eq!(token.balance(&bob), 0);
+    assert_eq!(token.balance(&alice), 1);
+}
+
+#[test]
+fn diff_of_overlapping_account_sets_pins_missing_observations() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let a = env.address();
+    let b = env.address();
+    let c = env.address();
+
+    token.mint_raw(&b, 5);
+    let before = token.snapshot_accounts([&a, &b]);
+    token.mint_raw(&b, 3);
+    token.mint_raw(&c, 9);
+    let after = token.snapshot_accounts([&b, &c]);
+
+    let diff = before.diff(&after);
+    // Observed only before: no delta, not a delta of zero.
+    assert_eq!(diff.balance_delta_of(&a), None);
+    // Observed in both: the real change.
+    assert_eq!(diff.balance_delta_of(&b), Some(3));
+    // Observed only after: no delta, not a delta of zero.
+    assert_eq!(diff.balance_delta_of(&c), None);
+}
+
+#[test]
+fn diff_records_an_unchanged_account_as_zero_not_missing() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let a = env.address();
+    token.mint_raw(&a, 4);
+
+    let before = token.snapshot_accounts([&a]);
+    let after = token.snapshot_accounts([&a]);
+
+    assert_eq!(before.diff(&after).balance_delta_of(&a), Some(0));
+}
+
+#[test]
+fn conflicting_balance_expectations_fail_before_the_closure_runs() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let runs = Cell::new(0);
+
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        token.assert_balances_delta([(&alice, 100), (&alice, 200)], || {
+            runs.set(runs.get() + 1);
+        });
+    }));
+
+    assert!(result.is_err());
+    assert_eq!(runs.get(), 0);
+}
+
+#[test]
+fn conflicting_whole_unit_expectations_fail_before_the_closure_runs() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let runs = Cell::new(0);
+
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        token.assert_balances_delta_whole([(&alice, 1), (&alice, 2)], || {
+            runs.set(runs.get() + 1);
+        });
+    }));
+
+    assert!(result.is_err());
+    assert_eq!(runs.get(), 0);
+}
+
+#[test]
+fn identical_duplicate_balance_expectations_are_accepted() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+
+    token.assert_balances_delta([(&alice, 100), (&alice, 100)], || {
+        token.mint_raw(&alice, 100);
+    });
+
+    assert_eq!(token.balance(&alice), 100);
+}
+
+#[test]
+fn revoking_one_allowance_leaves_the_other_intact() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let owner = env.address();
+    let first = env.address();
+    let second = env.address();
+
+    token.mint_raw(&owner, 500);
+    token.approve(&owner, &first, 50, 1_000);
+    token.approve(&owner, &second, 70, 1_000);
+    let owner_balance = token.balance(&owner);
+
+    token.approve(&owner, &first, 0, 1_000);
+    assert_eq!(token.allowance(&owner, &first), 0);
+    assert_eq!(token.allowance(&owner, &second), 70);
+    assert_eq!(token.balance(&owner), owner_balance);
+    assert_eq!(token.balance(&first), 0);
+    assert_eq!(token.balance(&second), 0);
+
+    // Repeating the revocation must not touch the remaining approval.
+    token.approve(&owner, &first, 0, 1_000);
+    assert_eq!(token.allowance(&owner, &first), 0);
+    assert_eq!(token.allowance(&owner, &second), 70);
+    assert_eq!(token.balance(&owner), owner_balance);
+
  fix/issues-708-709-710-712
 // ── #712: primary whole-balance accessors return misuse errors, never panic ──
 
@@ -401,5 +536,6 @@ fn allowance_is_live_at_live_until_ledger_and_zero_one_ledger_later() {
 
     // The later-expiring spender is unaffected.
     assert_eq!(token.allowance(&alice, &carol), 50);
+ main
  main
 }
