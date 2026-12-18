@@ -331,3 +331,36 @@ fn token_set_funds_several_assets_and_asserts_them_together() {
     tokens.assert_balances(&alice, [("USDC", 100_000_000), ("EURC", 100_000_005)]);
     assert_eq!(tokens.token("USDC").tracked_holders(), vec![alice]);
 }
+
+// ── #715: the allowance is live through live_until_ledger and zero after it ──
+
+#[test]
+fn allowance_is_live_at_live_until_ledger_and_zero_one_ledger_later() {
+    use soroban_sdk::testutils::Ledger as _;
+
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let bob = env.address();
+    let carol = env.address();
+    token.mint_raw(&alice, 200);
+    env.env().mock_all_auths_allowing_non_root_auth();
+
+    let start = env.env().ledger().sequence();
+    let live_until = start + 10;
+    token.approve(&alice, &bob, 100, live_until);
+    // A separate spender with a later expiration must keep its allowance across the boundary.
+    token.approve(&alice, &carol, 50, live_until + 100);
+
+    // Up to and including live_until_ledger the allowance is the approved amount.
+    env.advance_ledgers(live_until - start);
+    assert_eq!(env.env().ledger().sequence(), live_until);
+    assert_eq!(token.allowance(&alice, &bob), 100, "final live reading at live_until_ledger");
+
+    // The first ledger after the expiration reads zero.
+    env.advance_ledgers(1);
+    assert_eq!(token.allowance(&alice, &bob), 0, "first zero reading after live_until_ledger");
+
+    // The later-expiring spender is unaffected.
+    assert_eq!(token.allowance(&alice, &carol), 50);
+}
