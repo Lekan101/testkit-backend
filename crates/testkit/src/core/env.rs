@@ -263,6 +263,29 @@ impl EnvMetadata {
 struct LabelStore {
     address_to_label: Vec<(Address, String)>,
     label_to_address: HashMap<String, Address>,
+    label_positions: HashMap<String, u64>,
+}
+
+impl LabelStore {
+    /// Evict every label whose address was generated at generator offset `>= position`,
+    /// preserving earlier labels and preventing generator rewinds from aliasing
+    /// two labels onto the same replayed address.
+    fn truncate_from(&mut self, position: u64) {
+        let evicted: Vec<String> = self
+            .label_positions
+            .iter()
+            .filter_map(|(label, &pos)| (pos >= position).then(|| label.clone()))
+            .collect();
+        for label in evicted {
+            self.label_positions.remove(&label);
+            if let Some(addr) = self.label_to_address.remove(&label) {
+                self.address_to_label
+                    .retain(|(existing_addr, existing_label)| {
+                        !(existing_addr == &addr && existing_label == &label)
+                    });
+            }
+        }
+    }
 }
 
 /// A wrapper around [`soroban_sdk::Env`] that carries testkit state
@@ -513,14 +536,24 @@ impl<F: TestFixture> FixtureBuilder<F> {
             env.set_close_interval_override(ci);
         }
 
-        for label in self.labels {
+        let mut normalized = Vec::with_capacity(self.labels.len());
+        let mut seen = std::collections::HashSet::with_capacity(self.labels.len());
+        for label in &self.labels {
             let trimmed = label.trim();
             if trimmed.is_empty() {
                 return Err(TestkitError::misuse(
                     "address label cannot be empty or whitespace-only",
                 ));
             }
-            env.address_with_label(trimmed);
+            if !seen.insert(trimmed.to_string()) {
+                return Err(TestkitError::misuse(format!(
+                    "duplicate fixture account label '{trimmed}'"
+                )));
+            }
+            normalized.push(trimmed.to_string());
+        }
+        for label in normalized {
+            env.address_with_label(&label);
         }
 
         Ok(F::from_env(env))
@@ -745,6 +778,7 @@ impl TestEnv {
         if let Ok(store) = self.labels.get_mut() {
             store.address_to_label.clear();
             store.label_to_address.clear();
+            store.label_positions.clear();
         }
     }
 
@@ -930,13 +964,21 @@ impl TestEnv {
             );
         }
 
+        let pos = self.address_counter.get();
         let addr = self.address();
+        // Defense-in-depth: ensure a replayed address never retains a stale reverse mapping.
+        if let Some(idx) = store.address_to_label.iter().position(|(a, _)| a == &addr) {
+            let (_, stale_label) = store.address_to_label.remove(idx);
+            store.label_to_address.remove(&stale_label);
+            store.label_positions.remove(&stale_label);
+        }
         store
             .address_to_label
             .push((addr.clone(), label.to_string()));
         store
             .label_to_address
             .insert(label.to_string(), addr.clone());
+        store.label_positions.insert(label.to_string(), pos);
         addr
     }
 
@@ -1419,6 +1461,11 @@ impl TestEnv {
     /// ```
     pub fn reset_generator(&self) {
         self.address_counter.set(0);
+        let mut store = self
+            .labels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.truncate_from(0);
     }
 
     /// Attempt to reset the seeded generator to the initial position, returning `Ok(())`.
@@ -1458,6 +1505,11 @@ impl TestEnv {
             ));
         }
         self.address_counter.set(position);
+        let mut store = self
+            .labels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.truncate_from(position);
         Ok(())
     }
 

@@ -30,5 +30,7 @@
 mod fixtures;
 mod matrix;
 
-pub use fixtures::{unauthorized_callers, AdminUserActors, OwnerActors, PeerActors, RbacActors};
-pub use matrix::{AuthMatrix, CellOutcome, CellResult, MatrixReport};
+pub use fixtures::{
+    unauthorized_callers, AdminUserActors, OwnerActors, PeerActors, QuorumSubsets, RbacActors,
+};
+pub use matrix::{AuthMatrix, CellOutcome, CellResult, MatrixReport, PlannedCell, PolicyPreview};
