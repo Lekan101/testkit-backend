@@ -328,6 +328,27 @@ impl TtlSnapshot {
     pub fn diff(&self, later: &TtlSnapshot) -> i64 {
         i64::from(later.ttl) - i64::from(self.ttl)
     }
+
+    /// Like [`TtlSnapshot::diff`], but refuses to subtract readings of different
+    /// storage kinds (#703). A temporary and a persistent TTL are measured against
+    /// different minimums, so their difference means nothing.
+    ///
+    /// Matching kinds do not prove the snapshots came from the same key. Two
+    /// persistent entries of one contract look alike to this check. Compare
+    /// readings of the same key yourself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestkitError::Misuse`] naming both kinds when they differ.
+    pub fn checked_diff(&self, later: &TtlSnapshot) -> Result<i64, TestkitError> {
+        if self.kind != later.kind {
+            return Err(TestkitError::Misuse(format!(
+                "cannot compare a {:?} TTL reading with a {:?} one; their minimums differ",
+                self.kind, later.kind
+            )));
+        }
+        Ok(self.diff(later))
+    }
 }
 
 impl TestEnv {
@@ -896,6 +917,16 @@ impl TestEnv {
         keys: &[(K, &str)],
         f: impl FnOnce(),
     ) {
+        // An empty list watches nothing, so it proves nothing about a bump. Refuse it before
+        // running the callback, so a mistake cannot pass silently (#699).
+        if keys.is_empty() {
+            panic!(
+                "{}",
+                TestkitError::Misuse(
+                    "assert_bumps_ttl_multi needs at least one watched key; an empty list cannot show that the call extended any TTL".into()
+                )
+            );
+        }
         let befores: Vec<(Val, u32, &str)> = keys
             .iter()
             .map(|(k, label)| {
