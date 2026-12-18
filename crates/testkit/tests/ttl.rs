@@ -718,3 +718,95 @@ fn capability_guard_composes_with_assert_temporary_expires() {
         None,
     );
 }
+
+// ── #708 / #709 / #710: catalog parity, fallible checks, comparison ──
+
+#[test]
+fn check_ttl_capabilities_empty_requirement_succeeds() {
+    let env = TestEnv::new();
+    assert!(env.check_ttl_capabilities(&[]).is_ok());
+}
+
+#[test]
+fn check_ttl_capabilities_unknown_name_lists_all_valid_names() {
+    let env = TestEnv::new();
+    let err = env
+        .check_ttl_capabilities(&["nope", "ttl_inspection", "also_nope"])
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("nope, also_nope"), "{msg}");
+    assert!(msg.contains("ttl_inspection, ttl_extension"), "{msg}");
+}
+
+#[test]
+fn check_ttl_capabilities_reports_each_missing_name_once_in_catalog_order() {
+    let env = TestEnv::with_protocol_version(ARCHIVAL_PROTOCOL_SOROBAN_LAUNCH);
+    let err = env
+        .check_ttl_capabilities(&[
+            "state_archival_settings",
+            "ttl_inspection",
+            "contract_lifecycle",
+            "state_archival_settings",
+        ])
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!("protocol {ARCHIVAL_PROTOCOL_SOROBAN_LAUNCH}")),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("[contract_lifecycle, state_archival_settings]"),
+        "{msg}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "contract_lifecycle")]
+fn assert_ttl_capabilities_still_panics_on_missing() {
+    let env = TestEnv::with_protocol_version(ARCHIVAL_PROTOCOL_SOROBAN_LAUNCH);
+    env.assert_ttl_capabilities(&["contract_lifecycle"]);
+}
+
+#[test]
+fn compare_identical_snapshots_reports_nothing() {
+    let caps = TestEnv::new().ttl_capabilities();
+    let diff = caps.compare_with(&caps.clone());
+    assert!(diff.gained.is_empty());
+    assert!(diff.lost.is_empty());
+    assert!(diff.changed_settings.is_empty());
+}
+
+#[test]
+fn compare_reports_changed_minimum_persistent_ttl() {
+    let before_env = TestEnv::new();
+    let before = before_env.ttl_capabilities();
+    let changed_env = TestEnv::new();
+    let bumped = before.min_persistent_entry_ttl() + 7;
+    changed_env
+        .env()
+        .ledger()
+        .with_mut(|li| li.min_persistent_entry_ttl = bumped);
+    let after = changed_env.ttl_capabilities();
+
+    let diff = before.compare_with(&after);
+    assert!(diff.gained.is_empty() && diff.lost.is_empty());
+    assert_eq!(
+        diff.changed_settings,
+        vec![soroban_testkit::ttl::TtlSettingChange {
+            setting: "min_persistent_entry_ttl",
+            before: before.min_persistent_entry_ttl(),
+            after: bumped,
+        }]
+    );
+}
+
+#[test]
+fn compare_reports_gained_capabilities_between_protocols() {
+    use soroban_testkit::ttl::ARCHIVAL_PROTOCOL_STATE_ARCHIVAL;
+    let old = TestEnv::with_protocol_version(ARCHIVAL_PROTOCOL_SOROBAN_LAUNCH).ttl_capabilities();
+    let new = TestEnv::with_protocol_version(ARCHIVAL_PROTOCOL_STATE_ARCHIVAL).ttl_capabilities();
+    let diff = old.compare_with(&new);
+    assert!(diff.gained.contains(&"contract_lifecycle"), "{:?}", diff.gained);
+    assert!(diff.gained.contains(&"state_archival_settings"), "{:?}", diff.gained);
+    assert!(diff.lost.is_empty(), "{:?}", diff.lost);
+}

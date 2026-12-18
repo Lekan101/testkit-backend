@@ -1971,9 +1971,15 @@ impl TokenSnapshot {
     ///
     /// # Errors
     ///
-    /// Returns `Err(TestkitError)` if scaling overflows.
+    /// Returns `Err(TestkitError::Misuse)` if the snapshot has no primary
+    /// account, and `Err(TestkitError)` if scaling overflows. Never panics.
     pub fn balance_whole(&self) -> Result<i128, TestkitError> {
-        base_to_whole_units(self.balance(), SAC_DECIMALS)
+        let raw = self.balance.ok_or_else(|| {
+            TestkitError::Misuse(
+                "snapshot has no primary account; use balance_of_whole(&address) instead".into(),
+            )
+        })?;
+        base_to_whole_units(raw, SAC_DECIMALS)
     }
 
     /// The balance of `account` in **base units** (stroops) recorded in this snapshot.
@@ -2153,9 +2159,13 @@ impl TokenDiff {
     ///
     /// # Errors
     ///
-    /// Returns `Err(TestkitError)` if scaling overflows.
+    /// Returns `Err(TestkitError::Misuse)` if the diff has no primary account
+    /// delta, and `Err(TestkitError)` if scaling overflows. Never panics.
     pub fn balance_delta_whole(&self) -> Result<i128, TestkitError> {
-        base_to_whole_units(self.balance_delta(), SAC_DECIMALS)
+        let raw = self.balance_delta.ok_or_else(|| {
+            TestkitError::Misuse("diff has no primary account balance delta".into())
+        })?;
+        base_to_whole_units(raw, SAC_DECIMALS)
     }
 
     /// The signed change in balance of `account` in **base units** (after minus before).
