@@ -332,6 +332,44 @@ fn token_set_funds_several_assets_and_asserts_them_together() {
     assert_eq!(tokens.token("USDC").tracked_holders(), vec![alice]);
 }
 
+ fix/issues-708-709-710-712
+// ── #712: primary whole-balance accessors return misuse errors, never panic ──
+
+#[test]
+fn supply_snapshot_whole_balance_is_misuse_error() {
+    let env = TestEnv::new();
+    let token = env.token();
+    token.mint(&env.address(), 5);
+    let snap = token.snapshot_supply();
+    assert!(matches!(
+        snap.balance_whole(),
+        Err(soroban_testkit::core::TestkitError::Misuse(_))
+    ));
+}
+
+#[test]
+fn supply_diff_whole_balance_is_misuse_error() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    let before = token.snapshot_supply();
+    token.mint(&alice, 3);
+    let diff = before.diff(&token.snapshot_supply());
+    assert!(matches!(
+        diff.balance_delta_whole(),
+        Err(soroban_testkit::core::TestkitError::Misuse(_))
+    ));
+}
+
+#[test]
+fn single_account_whole_balance_still_truncates() {
+    let env = TestEnv::new();
+    let token = env.token();
+    let alice = env.address();
+    token.mint(&alice, 10);
+    let snap = token.snapshot(&alice);
+    assert_eq!(snap.balance_whole().unwrap(), 10);
+
 // ── #715: the allowance is live through live_until_ledger and zero after it ──
 
 #[test]
@@ -363,4 +401,5 @@ fn allowance_is_live_at_live_until_ledger_and_zero_one_ledger_later() {
 
     // The later-expiring spender is unaffected.
     assert_eq!(token.allowance(&alice, &carol), 50);
+ main
 }
