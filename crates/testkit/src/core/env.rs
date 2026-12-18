@@ -742,10 +742,11 @@ impl TestEnv {
     pub fn reset(&mut self) {
         self.env = Self::fresh_env_with_defaults(&self.ledger_defaults);
         self.address_counter.set(0);
-        if let Ok(store) = self.labels.get_mut() {
-            store.address_to_label.clear();
-            store.label_to_address.clear();
-        }
+        // Replace the store rather than clearing it through the lock: a
+        // panic while the lock was held (for example a duplicate label
+        // caught with catch_unwind) poisons it, and stale labels must not
+        // survive the reset either way.
+        self.labels = Mutex::new(LabelStore::default());
     }
 
     /// Build the raw SDK environment every `TestEnv` starts from. Shared by
@@ -1077,6 +1078,9 @@ impl TestEnv {
     /// Returns a [`TestkitError::Misuse`] if:
     /// - `n == 0`: requesting zero addresses indicates a test setup error.
     /// - `n > MAX_ADDRESS_BATCH_SIZE`: batch size exceeds the allowed threshold.
+    /// - fewer than `n` addresses remain before the stream is exhausted. The
+    ///   check runs before any address is drawn, so a failed call leaves the
+    ///   generator position unchanged.
     ///
     /// # Example
     ///
@@ -1101,6 +1105,12 @@ impl TestEnv {
                 "requested address batch size {n} exceeds the maximum limit of {MAX_ADDRESS_BATCH_SIZE}"
             )));
         }
+        let remaining = u64::MAX - self.address_counter.get();
+        if u64::try_from(n).unwrap_or(u64::MAX) > remaining {
+            return Err(TestkitError::Misuse(format!(
+                "address counter exhausted: requested {n} addresses but only {remaining} remain in this TestEnv's stream"
+            )));
+        }
         Ok((0..n).map(|_| self.address()).collect())
     }
 
@@ -1108,7 +1118,8 @@ impl TestEnv {
     ///
     /// # Errors
     ///
-    /// Returns [`TestkitError::Misuse`] if `n == 0` or `n > MAX_ADDRESS_BATCH_SIZE`.
+    /// Returns [`TestkitError::Misuse`] if `n == 0`, `n > MAX_ADDRESS_BATCH_SIZE`,
+    /// or fewer than `n` addresses remain in the stream.
     ///
     /// # Example
     ///

@@ -46,7 +46,7 @@
 
 use soroban_sdk::Address;
 
-use crate::core::TestEnv;
+use crate::core::{TestEnv, TestkitError, MAX_ADDRESS_BATCH_SIZE};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // OwnerActors — single privileged owner + one unprivileged challenger
@@ -619,12 +619,142 @@ impl PeerActors {
     }
 }
 
+// ──────────────────────────────────────────────────────────────────────────────
+// HandoverActors — ownership handover from a current owner to a candidate
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// A three-actor fixture for ownership handover tests.
+///
+/// `owner` holds the role before the handover, `candidate` is the nominated
+/// successor that holds it afterwards, and `observer` takes no part and must
+/// be rejected on both sides. [`HandoverActors::before`] and
+/// [`HandoverActors::after`] are the permission sets to check on either side
+/// of the transition.
+///
+/// # Example
+///
+/// ```
+/// use soroban_testkit::auth::HandoverActors;
+/// use soroban_testkit::core::TestEnv;
+///
+/// let env = TestEnv::new();
+/// let fx = HandoverActors::new(&env);
+/// assert_eq!(fx.before(), &[fx.owner.clone()]);
+/// assert_eq!(fx.after(), &[fx.candidate.clone()]);
+/// assert!(!fx.before().contains(&fx.observer));
+/// assert!(!fx.after().contains(&fx.observer));
+/// ```
+#[derive(Debug, Clone)]
+pub struct HandoverActors {
+    /// The owner before the handover.
+    pub owner: Address,
+    /// The nominated successor; the owner after the handover.
+    pub candidate: Address,
+    /// An unrelated address, rejected before and after the handover.
+    pub observer: Address,
+}
+
+impl HandoverActors {
+    /// Generate a fresh `HandoverActors` fixture from `env`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::auth::HandoverActors;
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let env = TestEnv::new();
+    /// let fx = HandoverActors::new(&env);
+    /// assert_ne!(fx.owner, fx.candidate);
+    /// ```
+    pub fn new(env: &TestEnv) -> Self {
+        Self {
+            owner: env.address(),
+            candidate: env.address(),
+            observer: env.address(),
+        }
+    }
+
+    /// Addresses allowed on owner-only entry points before the handover:
+    /// just `[owner]`.
+    pub fn before(&self) -> &[Address] {
+        std::slice::from_ref(&self.owner)
+    }
+
+    /// Addresses allowed on owner-only entry points after the handover:
+    /// just `[candidate]`.
+    pub fn after(&self) -> &[Address] {
+        std::slice::from_ref(&self.candidate)
+    }
+
+    /// Every address this fixture generated: owner, candidate, observer.
+    pub fn all(&self) -> Vec<Address> {
+        vec![
+            self.owner.clone(),
+            self.candidate.clone(),
+            self.observer.clone(),
+        ]
+    }
+}
+
 /// Generate deterministic unauthorized callers for property-based auth tests.
 ///
 /// The returned addresses are freshly generated from env and are guaranteed
 /// not to occur in allowed. This helper is useful for feeding a property
 /// test's unauthorized branch without accidentally selecting a valid actor.
+///
+/// # Panics
+///
+/// Panics with a [`TestkitError::Misuse`] in the cases where
+/// [`try_unauthorized_callers`] returns an error.
 pub fn unauthorized_callers(env: &TestEnv, allowed: &[Address], count: usize) -> Vec<Address> {
+    try_unauthorized_callers(env, allowed, count).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Checked variant of [`unauthorized_callers`].
+///
+/// A `count` of zero returns an empty list.
+///
+/// # Errors
+///
+/// Returns [`TestkitError::Misuse`] before drawing any address if `count`
+/// exceeds [`MAX_ADDRESS_BATCH_SIZE`], or if the environment's address stream
+/// may run out while skipping addresses in `allowed`. A failed call leaves the
+/// generator position unchanged.
+///
+/// # Example
+///
+/// ```
+/// use soroban_testkit::auth::try_unauthorized_callers;
+/// use soroban_testkit::core::TestEnv;
+///
+/// let env = TestEnv::new();
+/// assert!(try_unauthorized_callers(&env, &[], usize::MAX).is_err());
+/// assert_eq!(env.generator_position(), 0);
+/// assert!(try_unauthorized_callers(&env, &[], 0).unwrap().is_empty());
+/// ```
+pub fn try_unauthorized_callers(
+    env: &TestEnv,
+    allowed: &[Address],
+    count: usize,
+) -> Result<Vec<Address>, TestkitError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if count > MAX_ADDRESS_BATCH_SIZE {
+        return Err(TestkitError::misuse(format!(
+            "unauthorized_callers: requested {count} callers, more than the maximum of {MAX_ADDRESS_BATCH_SIZE}"
+        )));
+    }
+    // Each skipped allowed address costs one extra draw.
+    let worst_case = u64::try_from(count.saturating_add(allowed.len())).unwrap_or(u64::MAX);
+    let remaining = u64::MAX - env.generator_position();
+    if worst_case > remaining {
+        return Err(TestkitError::misuse(format!(
+            "unauthorized_callers: requested {count} callers but only {remaining} addresses remain in this TestEnv's stream"
+        )));
+    }
+
     let mut callers = Vec::with_capacity(count);
     while callers.len() < count {
         let candidate = env.address();
@@ -632,7 +762,7 @@ pub fn unauthorized_callers(env: &TestEnv, allowed: &[Address], count: usize) ->
             callers.push(candidate);
         }
     }
-    callers
+    Ok(callers)
 }
 
 #[cfg(test)]

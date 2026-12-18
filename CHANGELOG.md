@@ -35,6 +35,12 @@ section, so a merge can never land without a place to record the change.
 
 - `MatrixReport::to_markdown` and `markdown_report` render deterministic Markdown tables for CI and documentation.
 - `auth::unauthorized_callers` generates fresh callers for property-based authorization tests.
+- `auth::try_unauthorized_callers` checks the requested count and the remaining
+  address stream before drawing, and returns a `Misuse` error instead of
+  failing in the allocator.
+- `auth::HandoverActors` provides an owner, a nominated candidate and an
+  unrelated observer, with `before()` and `after()` permission sets for
+  ownership handover tests.
 - Added cookbook guidance for multisig-like roles and a documented async-adapter assessment.
 
 
@@ -175,6 +181,11 @@ section, so a merge can never land without a place to record the change.
 
 ### Fixed
 
+- `TestEnv::reset` clears address labels even after a caught panic poisoned
+  the label store, so neither lookup returns stale data.
+- `TestEnv::try_addresses` and `checked_addresses` return a `Misuse` error when
+  the batch would run past the end of the address stream, before drawing any
+  address.
 - Normalize leading and trailing whitespace consistently for generated address labels and lookups;
   validate actor batches with linear-time duplicate tracking; construct fixture environments only
   once when ledger defaults are overridden; and report a conservative size hint for shared address
