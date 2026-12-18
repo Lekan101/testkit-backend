@@ -909,12 +909,17 @@ impl TestEnv {
 
         let mut failures = Vec::new();
         for (key_val, before, label) in &befores {
-            let after = self.ttl_of_val(contract, kind, key_val);
-            if after <= *before {
-                let delta = i64::from(after) - i64::from(*before);
-                failures.push(format!(
-                    "{label}: before={before}, after={after} (delta={delta}); expected an increase"
-                ));
+            // Checked read: a missing key is reported under its own label and
+            // does not stop the remaining keys from being checked.
+            match self.try_ttl_of_val(contract, kind, key_val) {
+                Ok(after) if after > *before => {}
+                Ok(after) => {
+                    let delta = i64::from(after) - i64::from(*before);
+                    failures.push(format!(
+                        "{label}: before={before}, after={after} (delta={delta}); expected an increase"
+                    ));
+                }
+                Err(err) => failures.push(format!("{label}: {err}")),
             }
         }
 
@@ -1015,14 +1020,20 @@ impl TestEnv {
         f: impl FnOnce(),
     ) {
         let key_val = key.into_val(self.env());
-        let before = self.ttl_of_val(contract, kind, &key_val);
+        let before_ttl = self.ttl_of_val(contract, kind, &key_val);
+        let before_seq = self.ledger_info().sequence_number;
         f();
-        let after = self.ttl_of_val(contract, kind, &key_val);
-        if after > before {
+        let after_ttl = self.ttl_of_val(contract, kind, &key_val);
+        let after_seq = self.ledger_info().sequence_number;
+        // Compare absolute live-until positions. Comparing remaining TTL alone
+        // hides an extension when ledgers also elapsed during `f`.
+        let before_live = u64::from(before_seq) + u64::from(before_ttl);
+        let after_live = u64::from(after_seq) + u64::from(after_ttl);
+        if after_live > before_live {
             panic!(
                 "{}",
                 TestkitError::AssertionFailed(format!(
-                    "expected the call to NOT extend the {kind:?} TTL, but it went from {before} to {after}"
+                    "expected the call to NOT extend the {kind:?} TTL, but live-until moved from ledger {before_live} (ledger {before_seq}, TTL {before_ttl}) to ledger {after_live} (ledger {after_seq}, TTL {after_ttl})"
                 ))
             );
         }
@@ -1071,6 +1082,11 @@ impl TestEnv {
     /// });
     /// # }
     /// ```
+    /// Clock effects: this helper advances the ledger and does not restore it.
+    /// On return the ledger is one ledger before the entry's expiry. If `f`
+    /// panics, the panic is re-raised after that advance, so the ledger stays
+    /// at that position. Record any starting ledger before calling it if you
+    /// need it later, since it cannot be rewound.
     pub fn assert_runs_before_expiry<K: IntoVal<Env, Val>>(
         &self,
         contract: &Address,
@@ -1160,6 +1176,11 @@ impl TestEnv {
     /// });
     /// # }
     /// ```
+    /// Clock effects: this helper advances the ledger and does not restore it.
+    /// On return the ledger is one ledger past the entry's expiry. If `f`
+    /// panics, the panic is re-raised after that advance, so the ledger stays
+    /// at that position. Record any starting ledger before calling it if you
+    /// need it later, since it cannot be rewound.
     pub fn assert_runs_after_expiry<K: IntoVal<Env, Val>>(
         &self,
         contract: &Address,
@@ -1753,9 +1774,23 @@ impl TestEnv {
         }
         let extended = self.ttl_timeline(contract, StorageKind::Temporary, key_val);
 
-        // One ledger past the original last live ledger: an unextended
-        // entry is deleted here.
-        self.advance_ledgers(original.ttl_remaining.saturating_add(1));
+        // Observe one ledger past the original last live ledger. Measure the
+        // remaining distance from the current ledger, since the closure may
+        // already have moved it. An unextended entry is deleted at this point.
+        let observe_at = original.expires_at_sequence.saturating_add(1);
+        let now = self.ledger_info().sequence_number;
+        if now > observe_at {
+            panic!(
+                "{}",
+                TestkitError::AssertionFailed(format!(
+                    "missed the observation point: the closure advanced the ledger to {now}, past ledger {observe_at} (one past the original last live ledger {}), so the Temporary entry's original expiry can no longer be checked",
+                    original.expires_at_sequence
+                ))
+            );
+        }
+        if now < observe_at {
+            self.advance_ledgers(observe_at - now);
+        }
         if !self.temporary_entry_exists(contract, &key_val) {
             panic!(
                 "{}",
