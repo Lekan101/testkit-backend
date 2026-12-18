@@ -24,6 +24,12 @@ impl Store {
         env.storage().persistent().get(&key)
     }
 
+    /// Extends the persistent entry's TTL to the network maximum, so a test can see a bump.
+    pub fn touch_persistent(env: Env, key: Symbol) {
+        let max = env.storage().max_ttl();
+        env.storage().persistent().extend_ttl(&key, max, max);
+    }
+
     pub fn set_temporary(env: Env, key: Symbol, value: i128) {
         env.storage().temporary().set(&key, &value);
     }
@@ -719,6 +725,7 @@ fn capability_guard_composes_with_assert_temporary_expires() {
     );
 }
 
+ fix/issues-708-709-710-712
 // ── #708 / #709 / #710: catalog parity, fallible checks, comparison ──
 
 #[test]
@@ -809,4 +816,110 @@ fn compare_reports_gained_capabilities_between_protocols() {
     assert!(diff.gained.contains(&"contract_lifecycle"), "{:?}", diff.gained);
     assert!(diff.gained.contains(&"state_archival_settings"), "{:?}", diff.gained);
     assert!(diff.lost.is_empty(), "{:?}", diff.lost);
+
+// ── #699: an empty multi-key assertion is refused before the callback ─────────
+
+#[test]
+fn assert_bumps_ttl_multi_rejects_an_empty_key_list_before_the_callback() {
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let calls = Cell::new(0u32);
+    let keys: [(Symbol, &str); 0] = [];
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        env.assert_bumps_ttl_multi(&id, StorageKind::Persistent, &keys, || calls.set(calls.get() + 1));
+    }));
+
+    assert!(result.is_err(), "an empty key list must be refused");
+    assert_eq!(calls.get(), 0, "the callback must not run for an empty key list");
+    let message = result
+        .unwrap_err()
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(message.contains("at least one watched key"), "unclear message: {message}");
+}
+
+#[test]
+fn assert_bumps_ttl_multi_runs_the_callback_once_and_verifies_one_extension() {
+    use std::cell::Cell;
+
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_persistent(&symbol_short!("k"), &1);
+    let calls = Cell::new(0u32);
+
+    env.assert_bumps_ttl_multi(
+        &id,
+        StorageKind::Persistent,
+        &[(symbol_short!("k"), "k")],
+        || {
+            calls.set(calls.get() + 1);
+            client.touch_persistent(&symbol_short!("k"));
+        },
+    );
+
+    assert_eq!(calls.get(), 1, "the callback must run exactly once");
+}
+
+// ── #703: checked snapshot comparison refuses mixed storage kinds ───────────
+
+#[test]
+fn checked_diff_reports_a_negative_delta_for_two_readings_of_one_kind() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_persistent(&symbol_short!("p"), &7);
+
+    let before = env.ttl_snapshot(&id, StorageKind::Persistent, symbol_short!("p"));
+    env.advance_ledgers(10);
+    let after = env.ttl_snapshot(&id, StorageKind::Persistent, symbol_short!("p"));
+
+    assert_eq!(before.checked_diff(&after).unwrap(), -10);
+    assert_eq!(before.checked_diff(&after).unwrap(), before.diff(&after));
+}
+
+#[test]
+fn checked_diff_names_both_kinds_when_they_differ() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_persistent(&symbol_short!("p"), &7);
+    client.set_temporary(&symbol_short!("t"), &7);
+
+    let persistent = env.ttl_snapshot(&id, StorageKind::Persistent, symbol_short!("p"));
+    let temporary = env.ttl_snapshot(&id, StorageKind::Temporary, symbol_short!("t"));
+
+    let err = persistent.checked_diff(&temporary).unwrap_err().to_string();
+    assert!(err.contains("Persistent"), "missing Persistent in: {err}");
+    assert!(err.contains("Temporary"), "missing Temporary in: {err}");
+}
+
+// ── #702: expire advances the shared clock, it does not pick entries ────────
+
+#[test]
+fn expire_advances_past_max_entry_ttl_and_takes_every_kind_with_it() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_temporary(&symbol_short!("t"), &1);
+    client.set_persistent(&symbol_short!("p"), &2);
+    client.touch_persistent(&symbol_short!("p"));
+
+    let max_entry_ttl = env.archival_parameters().max_entry_ttl;
+    let before = env.env().ledger().sequence();
+    env.expire(StorageKind::Temporary);
+    let after = env.env().ledger().sequence();
+
+    // The step follows the runtime max_entry_ttl, not a hardcoded number.
+    assert_eq!(after - before, max_entry_ttl + 1);
+    // Expiring one kind does not spare the other: the persistent entry is gone too.
+    assert!(env
+        .try_ttl_of(&id, StorageKind::Persistent, symbol_short!("p"))
+        .is_err());
+ main
 }
