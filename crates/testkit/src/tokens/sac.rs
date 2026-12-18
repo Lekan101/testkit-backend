@@ -482,6 +482,11 @@ impl TestToken {
     /// holders the testkit funded, the same population [`TestToken::total_tracked`]
     /// sums over.
     ///
+    /// To check a transfer recipient, read its live balance, or name it in
+    /// [`TestToken::snapshot_accounts`] and compare snapshots with
+    /// [`TokenSnapshot::diff`]. Membership in this list does not follow
+    /// transfers (#717).
+    ///
     /// # Example
     ///
     /// ```
@@ -784,23 +789,28 @@ impl TestToken {
     {
         let items: Vec<_> = allocations.into_iter().collect();
         let mut raw_items = Vec::with_capacity(items.len());
-        for item in &items {
+        // Every row is converted before any mint, so a bad row later in the
+        // batch is reported with its index and nothing is minted (#718).
+        for (index, item) in items.iter().enumerate() {
             let amount = item.amount();
             let to = item.recipient();
             if amount < 0 {
                 return Err(TestkitError::Misuse(format!(
                     "cannot mint negative amount {amount} to {to:?}"
-                )));
+                ))
+                .with_context(format!("allocation {index} (to {to:?})")));
             }
             let raw = self.to_base_units(amount).map_err(|err| {
                 TestkitError::Misuse(format!(
                     "mint_many({amount}) overflows i128 once converted to base units: {err}"
                 ))
+                .with_context(format!("allocation {index} (to {to:?})"))
             })?;
             raw_items.push((to, raw));
         }
-        for (to, raw) in raw_items {
-            self.try_mint_raw(to, raw)?;
+        for (index, (to, raw)) in raw_items.into_iter().enumerate() {
+            self.try_mint_raw(to, raw)
+                .map_err(|err| err.with_context(format!("allocation {index} (to {to:?})")))?;
         }
         Ok(())
     }
@@ -843,17 +853,20 @@ impl TestToken {
         I::Item: MintAllocation,
     {
         let items: Vec<_> = allocations.into_iter().collect();
-        for item in &items {
+        for (index, item) in items.iter().enumerate() {
             let amount = item.amount();
             let to = item.recipient();
             if amount < 0 {
                 return Err(TestkitError::Misuse(format!(
                     "cannot mint negative amount {amount} to {to:?}"
-                )));
+                ))
+                .with_context(format!("allocation {index} (to {to:?})")));
             }
         }
-        for item in items {
-            self.try_mint_raw(item.recipient(), item.amount())?;
+        for (index, item) in items.into_iter().enumerate() {
+            let to = item.recipient();
+            self.try_mint_raw(to, item.amount())
+                .map_err(|err| err.with_context(format!("allocation {index} (to {to:?})")))?;
         }
         Ok(())
     }
@@ -1410,6 +1423,93 @@ impl TestToken {
             Err(_) => Err(TestkitError::AssertionFailed(format!(
                 "burn of {amount} base units from {from:?} trapped with panic"
             ))),
+        }
+    }
+
+    /// Attempt to move `amount` base units from `from` to `to` as `spender`,
+    /// drawing on the allowance `from` granted to `spender` (#719).
+    ///
+    /// Requires `spender`'s authorization. Returns `Err` when the allowance or
+    /// the balance is insufficient, or when authorization is missing. On error
+    /// no balance or allowance changes.
+    pub fn try_transfer_from(
+        &self,
+        spender: &Address,
+        from: &Address,
+        to: &Address,
+        amount: i128,
+    ) -> Result<(), TestkitError> {
+        let invoke_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            TokenClient::new(&self.env, &self.address).try_transfer_from(spender, from, to, &amount)
+        }));
+
+        match invoke_res {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Err(err)) => Err(TestkitError::AssertionFailed(format!(
+                "transfer_from of {amount} base units from {from:?} to {to:?} as {spender:?} failed or trapped: {err:?}"
+            ))),
+            Ok(Ok(Err(err))) => Err(TestkitError::DecodeFailed(format!(
+                "transfer_from response decoding failed: {err:?}"
+            ))),
+            Err(_) => Err(TestkitError::AssertionFailed(format!(
+                "transfer_from of {amount} base units from {from:?} to {to:?} trapped with panic"
+            ))),
+        }
+    }
+
+    /// Move `amount` base units from `from` to `to` as `spender`, drawing on the
+    /// allowance. Panics if the call fails (#719).
+    ///
+    /// # Panics
+    ///
+    /// Panics with a [`TestkitError::AssertionFailed`] if the allowance or
+    /// balance is insufficient, or if authorization is missing.
+    pub fn transfer_from(&self, spender: &Address, from: &Address, to: &Address, amount: i128) {
+        if let Err(err) = self.try_transfer_from(spender, from, to, amount) {
+            panic!("{err}");
+        }
+    }
+
+    /// Attempt to burn `amount` base units from `owner` as `spender`, drawing on
+    /// the allowance `owner` granted to `spender` (#720).
+    ///
+    /// Requires `spender`'s authorization. Reduces both the owner's balance and
+    /// the remaining allowance. Tracked minted supply is not changed, the same as
+    /// [`TestToken::try_burn`].
+    pub fn try_burn_from(
+        &self,
+        spender: &Address,
+        owner: &Address,
+        amount: i128,
+    ) -> Result<(), TestkitError> {
+        let invoke_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            TokenClient::new(&self.env, &self.address).try_burn_from(spender, owner, &amount)
+        }));
+
+        match invoke_res {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Err(err)) => Err(TestkitError::AssertionFailed(format!(
+                "burn_from of {amount} base units from {owner:?} as {spender:?} failed or trapped: {err:?}"
+            ))),
+            Ok(Ok(Err(err))) => Err(TestkitError::DecodeFailed(format!(
+                "burn_from response decoding failed: {err:?}"
+            ))),
+            Err(_) => Err(TestkitError::AssertionFailed(format!(
+                "burn_from of {amount} base units from {owner:?} as {spender:?} trapped with panic"
+            ))),
+        }
+    }
+
+    /// Burn `amount` base units from `owner` as `spender`. Panics if the call
+    /// fails (#720).
+    ///
+    /// # Panics
+    ///
+    /// Panics with a [`TestkitError::AssertionFailed`] if the allowance or
+    /// balance is insufficient, or if authorization is missing.
+    pub fn burn_from(&self, spender: &Address, owner: &Address, amount: i128) {
+        if let Err(err) = self.try_burn_from(spender, owner, amount) {
+            panic!("{err}");
         }
     }
 
