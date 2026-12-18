@@ -473,6 +473,60 @@ fn generator_reset_reproduces_identical_stream() {
     assert_eq!(iter.next().unwrap(), first_round[0]);
 }
 
+// ── Issue #670: reset clears labels after a caught duplicate-label panic ──
+
+#[test]
+fn reset_clears_labels_after_a_caught_duplicate_label_panic() {
+    use soroban_testkit::core::TestEnv;
+
+    let mut env = TestEnv::with_seed(670);
+    let alice = env.address_with_label("alice");
+
+    // The duplicate panics while the label store lock is held, poisoning it.
+    let duplicate = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.address_with_label("alice")
+    }));
+    assert!(duplicate.is_err());
+
+    env.reset();
+    assert_eq!(env.label_of(&alice), None);
+    assert_eq!(env.address_for_label("alice"), None);
+
+    // The label can be registered again, and later resets keep working.
+    let alice_again = env.address_with_label("alice");
+    assert_eq!(env.address_for_label("alice"), Some(alice_again.clone()));
+    assert_eq!(env.label_of(&alice_again), Some("alice".to_string()));
+
+    env.reset();
+    assert_eq!(env.label_of(&alice_again), None);
+    assert_eq!(env.address_for_label("alice"), None);
+}
+
+// ── Issue #671: checked batches preflight the remaining counter space ──
+
+#[test]
+fn checked_batches_fail_before_drawing_when_the_stream_cannot_cover_them() {
+    use soroban_testkit::core::TestEnv;
+
+    let env = TestEnv::with_seed(671);
+    env.try_reset_generator_to(u64::MAX - 1).unwrap();
+
+    let err = env.try_addresses(2).unwrap_err();
+    assert!(err.is_misuse());
+    assert!(err.to_string().contains("address counter exhausted"));
+    assert_eq!(env.generator_position(), u64::MAX - 1);
+
+    let err = env.checked_addresses(2).unwrap_err();
+    assert!(err.is_misuse());
+    assert_eq!(env.generator_position(), u64::MAX - 1);
+
+    // The last single address can still be issued.
+    let last = env.address();
+    assert_eq!(env.generator_position(), u64::MAX);
+    env.try_reset_generator_to(u64::MAX - 1).unwrap();
+    assert_eq!(env.try_addresses(1).unwrap(), vec![last]);
+}
+
 // ── Issue #395: Assert independent TestEnv instances ──
 
 #[test]

@@ -490,6 +490,154 @@ fn all_fixtures_are_reproducible_from_the_same_seed() {
     assert_eq!(peer_a.outsider, peer_b.outsider);
 }
 
+// ── Issue #667: HandoverActors ───────────────────────────────────────────────
+
+use soroban_testkit::auth::HandoverActors;
+use std::cell::RefCell;
+
+fn auth_error() -> soroban_sdk::Error {
+    soroban_sdk::Error::from((
+        soroban_sdk::xdr::ScErrorType::Auth,
+        soroban_sdk::xdr::ScErrorCode::InvalidAction,
+    ))
+}
+
+/// Two-step ownership handover: the owner nominates, the nominee accepts.
+struct Ownable {
+    owner: RefCell<Address>,
+    pending: RefCell<Option<Address>>,
+}
+
+impl Ownable {
+    fn new(owner: &Address) -> Self {
+        Self {
+            owner: RefCell::new(owner.clone()),
+            pending: RefCell::new(None),
+        }
+    }
+
+    fn owner_only(&self, caller: &Address) -> Result<(), soroban_sdk::Error> {
+        if *caller == *self.owner.borrow() {
+            Ok(())
+        } else {
+            Err(auth_error())
+        }
+    }
+
+    fn nominate(&self, caller: &Address, candidate: &Address) -> Result<(), soroban_sdk::Error> {
+        self.owner_only(caller)?;
+        *self.pending.borrow_mut() = Some(candidate.clone());
+        Ok(())
+    }
+
+    fn accept(&self, caller: &Address) -> Result<(), soroban_sdk::Error> {
+        if self.pending.borrow().as_ref() != Some(caller) {
+            return Err(auth_error());
+        }
+        *self.owner.borrow_mut() = self.pending.borrow_mut().take().unwrap();
+        Ok(())
+    }
+}
+
+fn assert_owner_only(env: &TestEnv, fx: &HandoverActors, contract: &Ownable, allowed: &[Address]) {
+    AuthMatrix::new(env)
+        .entry_point("open", fx.all().as_slice(), |_| Ok(()))
+        .entry_point("owner_only", allowed, |caller| contract.owner_only(caller))
+        .assert_enforced();
+}
+
+fn run_handover(seed: u64) -> (HandoverActors, Address) {
+    let env = TestEnv::with_seed(seed);
+    let fx = HandoverActors::new(&env);
+    let contract = Ownable::new(&fx.owner);
+
+    assert_owner_only(&env, &fx, &contract, fx.before());
+
+    assert!(contract.nominate(&fx.observer, &fx.observer).is_err());
+    contract.nominate(&fx.owner, &fx.candidate).unwrap();
+    assert!(contract.accept(&fx.observer).is_err());
+    contract.accept(&fx.candidate).unwrap();
+
+    assert_owner_only(&env, &fx, &contract, fx.after());
+    let final_owner = contract.owner.borrow().clone();
+    (fx, final_owner)
+}
+
+#[test]
+fn handover_actors_are_distinct_and_observer_is_never_allowed() {
+    let env = TestEnv::new();
+    let fx = HandoverActors::new(&env);
+    assert_ne!(fx.owner, fx.candidate);
+    assert_ne!(fx.owner, fx.observer);
+    assert_ne!(fx.candidate, fx.observer);
+
+    assert_eq!(fx.before(), std::slice::from_ref(&fx.owner));
+    assert_eq!(fx.after(), std::slice::from_ref(&fx.candidate));
+    assert!(!fx.before().contains(&fx.observer));
+    assert!(!fx.after().contains(&fx.observer));
+    assert_eq!(
+        fx.all(),
+        vec![fx.owner.clone(), fx.candidate.clone(), fx.observer.clone()]
+    );
+}
+
+#[test]
+fn handover_actors_drive_a_role_transition_that_replays_with_a_fixed_seed() {
+    let (first, first_owner) = run_handover(667);
+    assert_eq!(first_owner, first.candidate);
+
+    let (replay, replay_owner) = run_handover(667);
+    assert_eq!(replay.all(), first.all());
+    assert_eq!(replay_owner, first_owner);
+}
+
+// ── Issue #666: bounded unauthorized caller generation ───────────────────────
+
+use soroban_testkit::auth::{try_unauthorized_callers, unauthorized_callers};
+
+#[test]
+fn unauthorized_callers_rejects_impossible_counts_without_moving_the_generator() {
+    let env = TestEnv::with_seed(666);
+    let allowed = env.addresses(2);
+    let position = env.generator_position();
+
+    let err = try_unauthorized_callers(&env, &allowed, usize::MAX).unwrap_err();
+    assert!(err.is_misuse());
+    assert!(err.to_string().contains("unauthorized_callers"));
+    assert_eq!(env.generator_position(), position);
+
+    // Near the end of the stream, a request that might run out fails up front.
+    env.try_reset_generator_to(u64::MAX - 2).unwrap();
+    let err = try_unauthorized_callers(&env, &allowed, 2).unwrap_err();
+    assert!(err.is_misuse());
+    assert_eq!(env.generator_position(), u64::MAX - 2);
+}
+
+#[test]
+#[should_panic(expected = "unauthorized_callers")]
+fn unauthorized_callers_panics_with_fixture_context_on_misuse() {
+    let env = TestEnv::new();
+    let _ = unauthorized_callers(&env, &[], usize::MAX);
+}
+
+#[test]
+fn unauthorized_callers_handles_zero_and_ordinary_requests() {
+    let env = TestEnv::with_seed(666);
+    let allowed = env.addresses(3);
+
+    assert!(unauthorized_callers(&env, &allowed, 0).is_empty());
+    assert!(try_unauthorized_callers(&env, &allowed, 0)
+        .unwrap()
+        .is_empty());
+
+    let callers = unauthorized_callers(&env, &allowed, 5);
+    assert_eq!(callers.len(), 5);
+    for (i, caller) in callers.iter().enumerate() {
+        assert!(!allowed.contains(caller));
+        assert!(!callers[i + 1..].contains(caller));
+    }
+}
+
 #[test]
 fn fixtures_from_the_same_env_generate_non_overlapping_addresses() {
     let env = TestEnv::new();
