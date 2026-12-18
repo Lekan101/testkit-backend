@@ -175,6 +175,11 @@ section, so a merge can never land without a place to record the change.
 
 ### Fixed
 
+- `assert_bumps_ttl_multi` reports a missing watched key under its own label and still checks the remaining keys, in input order.
+- `assert_no_ttl_bump` compares absolute live-until ledgers, so an extension is caught even when ledgers also elapse inside the closure. The failure shows both ledger positions.
+- `assert_temporary_extension_defers_expiry` measures to the original absolute expiry boundary, not from the original remaining TTL, so a closure that advances time no longer overshoots. It reports a missed observation point clearly.
+- Docs for `assert_runs_before_expiry` and `assert_runs_after_expiry` state the post-call clock position, including after a caught callback panic.
+
 - Normalize leading and trailing whitespace consistently for generated address labels and lookups;
   validate actor batches with linear-time duplicate tracking; construct fixture environments only
   once when ledger defaults are overridden; and report a conservative size hint for shared address
