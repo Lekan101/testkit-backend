@@ -36,6 +36,14 @@ impl Store {
         env.storage().instance().set(&symbol_short!("v"), &value);
     }
 
+    pub fn extend_persistent(env: Env, key: Symbol, extend_to: u32) {
+        env.storage().persistent().extend_ttl(&key, extend_to, extend_to);
+    }
+
+    pub fn extend_temporary(env: Env, key: Symbol, extend_to: u32) {
+        env.storage().temporary().extend_ttl(&key, extend_to, extend_to);
+    }
+
     pub fn read_instance(env: Env) -> Option<i128> {
         env.storage().instance().get(&symbol_short!("v"))
     }
@@ -717,4 +725,169 @@ fn capability_guard_composes_with_assert_temporary_expires() {
         || client.read_temporary(&symbol_short!("t")),
         None,
     );
+}
+
+// Issue #701: the before/after helpers move the clock and do not restore it.
+#[test]
+fn assert_runs_before_expiry_leaves_the_clock_one_ledger_before_expiry() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    StoreClient::new(env.env(), &id).set_persistent(&symbol_short!("p"), &1);
+    let start = env.env().ledger().get().sequence_number;
+    let ttl = env.ttl_of(&id, StorageKind::Persistent, symbol_short!("p"));
+    let expires_at = start + ttl;
+
+    env.assert_runs_before_expiry(&id, StorageKind::Persistent, symbol_short!("p"), || {});
+
+    assert_eq!(env.env().ledger().get().sequence_number, expires_at - 1);
+}
+
+#[test]
+fn assert_runs_after_expiry_leaves_the_clock_one_ledger_past_expiry() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    StoreClient::new(env.env(), &id).set_persistent(&symbol_short!("p"), &1);
+    let start = env.env().ledger().get().sequence_number;
+    let ttl = env.ttl_of(&id, StorageKind::Persistent, symbol_short!("p"));
+    let expires_at = start + ttl;
+
+    env.assert_runs_after_expiry(&id, StorageKind::Persistent, symbol_short!("p"), || {});
+
+    assert_eq!(env.env().ledger().get().sequence_number, expires_at + 1);
+}
+
+#[test]
+fn a_panicking_before_expiry_callback_leaves_the_clock_at_the_observation_point() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    StoreClient::new(env.env(), &id).set_persistent(&symbol_short!("p"), &1);
+    let start = env.env().ledger().get().sequence_number;
+    let ttl = env.ttl_of(&id, StorageKind::Persistent, symbol_short!("p"));
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.assert_runs_before_expiry(&id, StorageKind::Persistent, symbol_short!("p"), || {
+            panic!("boom")
+        });
+    }));
+
+    assert!(result.is_err(), "the callback panic must propagate");
+    assert_eq!(env.env().ledger().get().sequence_number, start + ttl - 1);
+}
+
+// Issue #700: a missing watched key must not hide the other keys' results.
+#[test]
+fn bump_multi_reports_a_deleted_key_and_keeps_the_others_in_input_order() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_persistent(&symbol_short!("a"), &1);
+    client.set_persistent(&symbol_short!("b"), &1);
+    client.set_persistent(&symbol_short!("c"), &1);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.assert_bumps_ttl_multi(
+            &id,
+            StorageKind::Persistent,
+            &[(symbol_short!("a"), "first"), (symbol_short!("b"), "second"), (symbol_short!("c"), "third")],
+            || {
+                // Remove "a" and "c" is left unchanged; "b" is renewed.
+                env.env().as_contract(&id, || {
+                    env.env().storage().persistent().remove(&symbol_short!("a"));
+                });
+                client.extend_persistent(&symbol_short!("b"), &1_000);
+            },
+        );
+    }));
+
+    let message = panic_text(result.expect_err("the missing and unchanged keys must fail"));
+    assert!(message.contains("first"), "missing key label reported: {message}");
+    assert!(message.contains("third"), "unchanged key label reported: {message}");
+    assert!(!message.contains("second"), "renewed key must not be reported: {message}");
+    let first = message.find("first").unwrap();
+    let third = message.find("third").unwrap();
+    assert!(first < third, "failures reported in input order: {message}");
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else {
+        String::from("<non-string panic>")
+    }
+}
+
+// Issue #698: an extension masked by elapsed ledgers must still be detected.
+#[test]
+fn assert_no_ttl_bump_passes_when_only_ledgers_elapse() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    StoreClient::new(env.env(), &id).set_persistent(&symbol_short!("p"), &1);
+
+    env.assert_no_ttl_bump(&id, StorageKind::Persistent, symbol_short!("p"), || {
+        env.advance_ledgers(5);
+    });
+}
+
+#[test]
+#[should_panic(expected = "expected the call to NOT extend the Persistent TTL")]
+fn assert_no_ttl_bump_catches_an_extension_masked_by_elapsed_ledgers() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_persistent(&symbol_short!("p"), &1);
+    let ttl = env.ttl_of(&id, StorageKind::Persistent, symbol_short!("p"));
+
+    env.assert_no_ttl_bump(&id, StorageKind::Persistent, symbol_short!("p"), || {
+        env.advance_ledgers(5);
+        // Remaining TTL ends up below the original, but live-until grew by 3.
+        client.extend_persistent(&symbol_short!("p"), &(ttl - 2));
+    });
+}
+
+// Issue #697: the temporary extension check measures to an absolute boundary.
+#[test]
+fn temporary_renewal_that_advances_time_still_defers_expiry_past_the_original_lifetime() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_temporary(&symbol_short!("t"), &1);
+    let original = env.ttl_timeline(&id, StorageKind::Temporary, symbol_short!("t"));
+    let target_live_until = original.expires_at_sequence + 2;
+
+    env.assert_temporary_extension_defers_expiry(&id, symbol_short!("t"), || {
+        env.advance_ledgers(5);
+        let now = env.env().ledger().get().sequence_number;
+        client.extend_temporary(&symbol_short!("t"), &(target_live_until - now));
+    });
+}
+
+#[test]
+fn temporary_renewal_without_time_advance_still_defers_expiry() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_temporary(&symbol_short!("t"), &1);
+    let original = env.ttl_timeline(&id, StorageKind::Temporary, symbol_short!("t"));
+    let target_live_until = original.expires_at_sequence + 2;
+
+    env.assert_temporary_extension_defers_expiry(&id, symbol_short!("t"), || {
+        let now = env.env().ledger().get().sequence_number;
+        client.extend_temporary(&symbol_short!("t"), &(target_live_until - now));
+    });
+}
+
+#[test]
+#[should_panic(expected = "missed the observation point")]
+fn temporary_extension_check_reports_a_missed_observation_point() {
+    let env = TestEnv::new();
+    let id = env.env().register(Store, ());
+    let client = StoreClient::new(env.env(), &id);
+    client.set_temporary(&symbol_short!("t"), &1);
+    let original = env.ttl_timeline(&id, StorageKind::Temporary, symbol_short!("t"));
+
+    env.assert_temporary_extension_defers_expiry(&id, symbol_short!("t"), || {
+        env.advance_ledgers(original.ttl_remaining + 5);
+    });
 }
