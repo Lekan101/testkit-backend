@@ -46,7 +46,12 @@
 
 use soroban_sdk::Address;
 
+ fix/label-reset-batch-preflight-handover-fixture
 use crate::core::{TestEnv, TestkitError, MAX_ADDRESS_BATCH_SIZE};
+
+use crate::core::error::TestkitError;
+use crate::core::TestEnv;
+ main
 
 // ──────────────────────────────────────────────────────────────────────────────
 // OwnerActors — single privileged owner + one unprivileged challenger
@@ -617,6 +622,103 @@ impl PeerActors {
         all.push(self.outsider.clone());
         all
     }
+
+    /// Generate deterministic peer signer subsets immediately below, at, and
+    /// above `quorum`.
+    ///
+    /// - `below()` contains all combinations of size `quorum - 1` (empty when
+    ///   `quorum == 0`).
+    /// - `at()` contains all combinations of size `quorum`.
+    /// - `above()` contains all combinations of size `quorum + 1` (empty when
+    ///   `quorum == self.peers().len()`).
+    ///
+    /// Returns [`TestkitError::Misuse`] if `quorum > self.peers().len()`.
+    pub fn quorum_subsets(&self, quorum: usize) -> Result<QuorumSubsets, TestkitError> {
+        let n = self.peers.len();
+        if quorum > n {
+            return Err(TestkitError::misuse(format!(
+                "quorum threshold {quorum} exceeds peer count {n}"
+            )));
+        }
+
+        let below = match quorum.checked_sub(1) {
+            Some(k) => combinations(&self.peers, k),
+            None => Vec::new(),
+        };
+        let at = combinations(&self.peers, quorum);
+        let above = if quorum < n {
+            combinations(&self.peers, quorum + 1)
+        } else {
+            Vec::new()
+        };
+
+        Ok(QuorumSubsets {
+            quorum,
+            below,
+            at,
+            above,
+        })
+    }
+}
+
+/// Deterministic peer signer combinations grouped around a quorum threshold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuorumSubsets {
+    quorum: usize,
+    below: Vec<Vec<Address>>,
+    at: Vec<Vec<Address>>,
+    above: Vec<Vec<Address>>,
+}
+
+impl QuorumSubsets {
+    /// The requested quorum threshold.
+    pub fn quorum(&self) -> usize {
+        self.quorum
+    }
+
+    /// All peer combinations of size `quorum - 1` (empty if `quorum == 0`).
+    pub fn below(&self) -> &[Vec<Address>] {
+        &self.below
+    }
+
+    /// All peer combinations of size `quorum`.
+    pub fn at(&self) -> &[Vec<Address>] {
+        &self.at
+    }
+
+    /// All peer combinations of size `quorum + 1` (empty if `quorum == peer count`).
+    pub fn above(&self) -> &[Vec<Address>] {
+        &self.above
+    }
+}
+
+fn combinations(peers: &[Address], k: usize) -> Vec<Vec<Address>> {
+    fn recurse(
+        peers: &[Address],
+        start: usize,
+        k: usize,
+        current: &mut Vec<Address>,
+        out: &mut Vec<Vec<Address>>,
+    ) {
+        if current.len() == k {
+            out.push(current.clone());
+            return;
+        }
+        let remaining = k - current.len();
+        if peers.len().saturating_sub(start) < remaining {
+            return;
+        }
+        for i in start..=(peers.len() - remaining) {
+            current.push(peers[i].clone());
+            recurse(peers, i + 1, k, current, out);
+            current.pop();
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut current = Vec::with_capacity(k);
+    recurse(peers, 0, k, &mut current, &mut out);
+    out
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

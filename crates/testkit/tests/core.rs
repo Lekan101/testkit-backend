@@ -546,3 +546,107 @@ fn assert_independent_verifies_isolation() {
     assert!(err.is_assertion_failed());
     assert!(err.to_string().contains("same TestEnv instance"));
 }
+
+// ── Issue #669: Checked error for duplicate fixture account labels ───────────
+
+#[test]
+fn fixture_builder_try_build_rejects_exact_and_whitespace_duplicate_labels() {
+    use soroban_testkit::core::TestEnv;
+
+    let exact_err = TestEnv::fixture_builder()
+        .with_account_label("owner")
+        .with_account_label("owner")
+        .try_build()
+        .unwrap_err();
+    assert!(exact_err.is_misuse());
+    assert!(exact_err.to_string().contains("owner"));
+
+    let ws_err = TestEnv::fixture_builder()
+        .with_account_label("owner")
+        .with_account_label("  owner  ")
+        .try_build()
+        .unwrap_err();
+    assert!(ws_err.is_misuse());
+    assert!(ws_err.to_string().contains("owner"));
+}
+
+#[test]
+fn fixture_builder_valid_two_label_fixture_retains_insertion_order() {
+    use soroban_testkit::core::TestEnv;
+
+    let env = TestEnv::fixture_builder()
+        .seed(669)
+        .with_account_label("first")
+        .with_account_label("second")
+        .try_build()
+        .expect("distinct labels should build");
+
+    let reference = TestEnv::with_seed(669);
+    let expected_first = reference.address();
+    let expected_second = reference.address();
+
+    assert_eq!(env.address_for_label("first"), Some(expected_first.clone()));
+    assert_eq!(
+        env.address_for_label("second"),
+        Some(expected_second.clone())
+    );
+    assert_eq!(env.label_of(&expected_first), Some("first".to_string()));
+    assert_eq!(env.label_of(&expected_second), Some("second".to_string()));
+}
+
+// ── Issue #672: Generator rewinds never alias two account labels ─────────────
+
+#[test]
+fn reset_generator_to_zero_evicts_stale_labels_and_keeps_lookups_consistent() {
+    use soroban_testkit::core::TestEnv;
+
+    let env = TestEnv::with_seed(672);
+    let alice = env.address_with_label("alice");
+    let bob = env.address_with_label("bob");
+
+    env.reset_generator();
+
+    // Stale labels at/after offset 0 are cleared on rewind.
+    assert_eq!(env.address_for_label("alice"), None);
+    assert_eq!(env.address_for_label("bob"), None);
+    assert_eq!(env.label_of(&alice), None);
+    assert_eq!(env.label_of(&bob), None);
+
+    // Deterministic replay produces the same address under the new label only.
+    let carol = env.address_with_label("carol");
+    assert_eq!(carol, alice);
+    assert_eq!(env.address_for_label("carol"), Some(carol.clone()));
+    assert_eq!(env.label_of(&carol), Some("carol".to_string()));
+    assert_eq!(env.address_for_label("alice"), None);
+}
+
+#[test]
+fn reset_generator_to_labeled_offset_preserves_earlier_labels_and_evicts_later_ones() {
+    use soroban_testkit::core::TestEnv;
+
+    let env = TestEnv::with_seed(6720);
+    let alice = env.address_with_label("alice"); // offset 0
+    let bob = env.address_with_label("bob"); // offset 1
+    let charlie = env.address_with_label("charlie"); // offset 2
+
+    env.try_reset_generator_to(1)
+        .expect("reset to offset 1 should succeed");
+
+    // Offset 0 label is unaffected.
+    assert_eq!(env.address_for_label("alice"), Some(alice.clone()));
+    assert_eq!(env.label_of(&alice), Some("alice".to_string()));
+
+    // Offsets >= 1 are evicted.
+    assert_eq!(env.address_for_label("bob"), None);
+    assert_eq!(env.address_for_label("charlie"), None);
+    assert_eq!(env.label_of(&bob), None);
+    assert_eq!(env.label_of(&charlie), None);
+
+    // Replaying offset 1 with a new label keeps forward/reverse lookups consistent.
+    let dave = env.address_with_label("dave");
+    assert_eq!(dave, bob);
+    assert_eq!(env.address_for_label("dave"), Some(dave.clone()));
+    assert_eq!(env.label_of(&dave), Some("dave".to_string()));
+    assert_eq!(env.address_for_label("bob"), None);
+    assert_eq!(env.address_for_label("alice"), Some(alice));
+}

@@ -63,7 +63,7 @@ mod capabilities;
 mod expiry;
 mod observe;
 
-pub use capabilities::SdkTtlCapabilities;
+pub use capabilities::{SdkTtlCapabilities, TtlCapabilityComparison, TtlSettingChange};
 pub use expiry::{
     ArchivalParameters, StorageKind, TtlSnapshot, TtlTimeline,
     ARCHIVAL_PROTOCOL_CONTRACT_LIFECYCLE, ARCHIVAL_PROTOCOL_SOROBAN_LAUNCH,
